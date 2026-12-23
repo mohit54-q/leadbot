@@ -140,50 +140,68 @@ def intent(text):
         return "unclear"
 
 
-def ai(phone, text, stage):
-    """Ask the LLM: is this a question, or an answer to the current step? None if unavailable."""
-    key = os.getenv("GEMINI_API_KEY")
+def ai(phone, text):
+    """Gemini runs the whole conversation. Returns (data, error)."""
+    key = os.getenv("GEMINI_API_KEY", "").strip()
     if not key:
-        return None
-    system = ("You are a polite sales assistant on chat. Reply in the customer's language (Hinglish if they use it). "
-              f"Business facts: {BUSINESS_INFO} Never invent prices, offers or promises; if unsure, say the team will confirm. "
-              f"Conversation step: {stage}. Steps: ask_interest, ask_need, ask_budget, ask_timeline. "
-              'Return only JSON: {"type": "question" or "answer", "interest": "yes", "no" or "unclear", '
-              '"reply": "short helpful answer if they asked a question or raised a doubt, else empty"}')
+        return None, "key missing"
+    lead = q("SELECT need,budget,timeline FROM leads WHERE phone=?", (phone,))[0]
+    system = (
+        "You are a friendly, natural sales assistant chatting for a business. You are an AI; say so if asked. "
+        f"Business facts: {BUSINESS_INFO}\n"
+        "Reply in the customer's language and tone (Hinglish if they use it). Respond to what they actually said, "
+        "including small talk and questions, in 1-3 short sentences. Then, only when natural, move one step forward: "
+        "understand their need, then budget, then timeline, then offer a call. Never repeat a question already answered. "
+        "Never invent prices or promises; say the team will confirm. Do not pressure; accept a no politely.\n"
+        f"Known so far: {json.dumps(dict(lead))}\n"
+        'Return only JSON: {"reply": str, "need": str, "budget": str, "timeline": str, '
+        '"status": "chatting" | "not_interested" | "call_requested"}. Use "" for unknown fields.')
     past = HISTORY.setdefault(phone, [])
-    try:
-        r = requests.post("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", timeout=30,
-                          headers={"Authorization": f"Bearer {key}"},
-                          json={"model": os.getenv("GEMINI_MODEL", "gemini-3.8-flash"),
-                                "response_format": {"type": "json_object"},
-                                "messages": [{"role": "system", "content": system}, *past[-6:],
-                                             {"role": "user", "content": text[:500]}]})
-        r.raise_for_status()
-        out = json.loads(r.json()["choices"][0]["message"]["content"])
-        past += [{"role": "user", "content": text[:500]}, {"role": "assistant", "content": str(out.get("reply", ""))}]
-        del past[:-6]
-        return out
-    except (requests.RequestException, ValueError, KeyError, IndexError, AttributeError) as e:
-        print("AI error:", e)
-        return None
+    turn = {"role": "user", "parts": [{"text": text[:500]}]}
+    error = "no model"
+    for model in (os.getenv("GEMINI_MODEL", "gemini-3.8-flash"), "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
+        try:
+            r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                              headers={"x-goog-api-key": key}, timeout=30,
+                              json={"systemInstruction": {"parts": [{"text": system}]},
+                                    "contents": past + [turn],
+                                    "generationConfig": {"responseMimeType": "application/json"}})
+            if not r.ok:
+                error = str(r.status_code)
+                print("AI error:", model, r.status_code, r.text[:300], flush=True)
+                continue
+            out = json.loads(r.json()["candidates"][0]["content"]["parts"][-1]["text"])
+            answer = str(out["reply"])
+            past += [turn, {"role": "model", "parts": [{"text": answer}]}]
+            del past[:-12]
+            return out, None
+        except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as e:
+            error = type(e).__name__
+            print("AI error:", model, e, flush=True)
+    return None, error
 
 
 def reply(phone, text):
-    """Answer questions with AI, then continue the sales steps."""
-    rows = q("SELECT stage FROM leads WHERE phone=?", (phone,))
-    stage = rows[0]["stage"] if rows else "new"
-    nudge = {"ask_interest": "Kya aap interested hain?", "ask_need": "Aapko kis cheez mein help chahiye?",
-             "ask_budget": "Aapka approx budget kitna hai?", "ask_timeline": "Kab tak chahiye?",
-             "qualified": "Call chahiye to CALL likhiye.", "call_requested": ""}
-    if stage in nudge and text.strip().lower() not in ("stop", "unsubscribe", "call", "call me"):
-        out = ai(phone, text, stage)
-        if out:
-            done = stage in ("qualified", "call_requested")
-            if out.get("reply") and (done or out.get("type") == "question"):
-                return f"{out['reply']}\n\n{nudge[stage]}".strip()
-            if stage == "ask_interest" and out.get("interest") in ("yes", "no"):
-                text = out["interest"]
-    return flow(phone, text)
+    q("INSERT OR IGNORE INTO leads(phone) VALUES(?)", (phone,))
+    stage = q("SELECT stage FROM leads WHERE phone=?", (phone,))[0]["stage"]
+    low = text.strip().lower()
+    if low in ("stop", "unsubscribe") or (stage == "opted_out" and low != "start"):
+        return flow(phone, text)
+    out, error = ai(phone, text)
+    if not out:
+        answer = flow(phone, text)
+        if phone.startswith("web-"):  # show the reason in the demo only
+            answer = f"[AI off: {error}] {answer}"
+        return answer
+    for field in ("need", "budget", "timeline"):
+        if out.get(field):
+            q(f"UPDATE leads SET {field}=? WHERE phone=?", (str(out[field])[:300], phone))
+    lead = q("SELECT need,budget,timeline FROM leads WHERE phone=?", (phone,))[0]
+    status = out.get("status")
+    if status not in ("not_interested", "call_requested"):
+        status = next((f"ask_{f}" for f in ("need", "budget", "timeline") if not lead[f]), "qualified")
+    q("UPDATE leads SET stage=?, opted_in=1 WHERE phone=?", (status, phone))
+    return str(out["reply"])
 
 
 def flow(phone, text):
@@ -286,14 +304,14 @@ input{flex:1;min-width:0;border:0;border-radius:20px;padding:10px 14px;font:inhe
 <div class="bar"><input id="text" maxlength="500" placeholder="Type a message" aria-label="Message"><button id="send">Send</button></div></main>
 <script>
 const $=id=>document.getElementById(id);let sid;
-const chips={"":["hi"],ask_interest:["haan","nahi"],ask_need:["Website","Automation"],ask_budget:["10,000","50,000"],ask_timeline:["1 week","1 month"],qualified:["call"],not_interested:["start"],opted_out:["start"]};
+const chips={"":["hi","aap kya karte ho?"]};
 function bubble(t,c){const d=document.createElement("div");d.className="m "+c;d.textContent=t;$("log").append(d);$("log").scrollTop=1e9}
 function show(stage){document.querySelectorAll("li").forEach(l=>l.classList.toggle("on",l.dataset.s===stage));
 $("quick").replaceChildren(...(chips[stage]||[]).map(t=>{const b=document.createElement("button");b.textContent=t;b.onclick=()=>send(t);return b}))}
 async function send(t){t=t.trim();if(!t)return;bubble(t,"me");$("text").value="";
 try{const r=await fetch("/chat",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({session:sid,text:t})});
 if(!r.ok)throw 0;const d=await r.json();bubble(d.reply,"bot");show(d.stage)}catch(e){bubble("Message not delivered. Wait a minute and send it again.","bot")}}
-function reset(){sid=Math.random().toString(36).slice(2,12);$("log").replaceChildren();bubble("Type hi to start.","bot");show("")}
+function reset(){sid=Math.random().toString(36).slice(2,12);$("log").replaceChildren();bubble("Kuch bhi poochiye.","bot");show("")}
 $("send").onclick=()=>send($("text").value);$("text").onkeydown=e=>{if(e.key==="Enter")send($("text").value)};$("reset").onclick=reset;reset();
 </script></body></html>"""
 
