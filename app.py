@@ -3,7 +3,7 @@ import csv, hashlib, hmac, json, os, re, sqlite3
 from contextlib import closing
 import requests
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse
 
 DB = os.getenv("DB_PATH", "leads.db")
 API_KEY = os.getenv("API_KEY", "change-me")
@@ -208,6 +208,67 @@ def stats(x_api_key: str = Header("")):
     auth(x_api_key)
     export()
     return {r["stage"]: r["n"] for r in q("SELECT stage, COUNT(*) n FROM leads GROUP BY stage")}
+
+
+PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>LeadBot demo</title>
+<style>
+*{box-sizing:border-box;margin:0}
+body{font:15px/1.45 "Segoe UI",system-ui,sans-serif;background:#0f3d3a;color:#fff;min-height:100vh;display:flex;flex-wrap:wrap;gap:48px;align-items:center;justify-content:center;padding:24px}
+.info{max-width:340px}h1{font-size:34px;line-height:1.15;margin-bottom:12px}.info p{color:#bfe0d8}
+ol{list-style:none;padding:0;margin-top:24px}li{padding:9px 14px;border-left:3px solid #2d6660;color:#9cc5bc}
+li.on{border-color:#ffd166;color:#fff;font-weight:600}
+.phone{width:380px;max-width:100%;height:640px;max-height:88vh;display:flex;flex-direction:column;border-radius:22px;overflow:hidden;background:#efe7dd;box-shadow:0 24px 60px #0007}
+header{background:#075e54;padding:14px 16px;display:flex;justify-content:space-between;align-items:center}
+header b{display:block}header small{color:#cfe9e2}
+button{font:inherit;cursor:pointer;border:0;border-radius:20px;padding:8px 14px}
+#log{flex:1;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:8px;color:#111}
+.m{max-width:80%;padding:8px 12px;border-radius:10px;background:#fff;white-space:pre-wrap;overflow-wrap:anywhere}
+.me{align-self:flex-end;background:#dcf8c6}.bot{align-self:flex-start}
+#quick{display:flex;gap:8px;padding:0 12px 8px;flex-wrap:wrap}#quick button{background:#fff;color:#075e54}
+.bar{display:flex;gap:8px;padding:10px;background:#f0f0f0}
+input{flex:1;min-width:0;border:0;border-radius:20px;padding:10px 14px;font:inherit}
+.bar button{background:#00a884;color:#fff}
+</style></head><body>
+<section class="info"><h1>Lead qualification bot</h1>
+<p>Chat like a customer. The bot collects need, budget and timeline, then marks the lead as qualified. This is a web demo, not WhatsApp.</p>
+<ol><li data-s="ask_interest">Interest</li><li data-s="ask_need">Need</li><li data-s="ask_budget">Budget</li><li data-s="ask_timeline">Timeline</li><li data-s="qualified">Qualified</li><li data-s="call_requested">Call requested</li></ol></section>
+<main class="phone"><header><div><b>LeadBot</b><small>Automated assistant</small></div><button id="reset">New chat</button></header>
+<div id="log" aria-live="polite"></div><div id="quick"></div>
+<div class="bar"><input id="text" maxlength="500" placeholder="Type a message" aria-label="Message"><button id="send">Send</button></div></main>
+<script>
+const $=id=>document.getElementById(id);let sid;
+const chips={"":["hi"],ask_interest:["haan","nahi"],ask_need:["Website","Automation"],ask_budget:["10,000","50,000"],ask_timeline:["1 week","1 month"],qualified:["call"],not_interested:["start"],opted_out:["start"]};
+function bubble(t,c){const d=document.createElement("div");d.className="m "+c;d.textContent=t;$("log").append(d);$("log").scrollTop=1e9}
+function show(stage){document.querySelectorAll("li").forEach(l=>l.classList.toggle("on",l.dataset.s===stage));
+$("quick").replaceChildren(...(chips[stage]||[]).map(t=>{const b=document.createElement("button");b.textContent=t;b.onclick=()=>send(t);return b}))}
+async function send(t){t=t.trim();if(!t)return;bubble(t,"me");$("text").value="";
+try{const r=await fetch("/chat",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({session:sid,text:t})});
+if(!r.ok)throw 0;const d=await r.json();bubble(d.reply,"bot");show(d.stage)}catch(e){bubble("Message not delivered. Wait a minute and send it again.","bot")}}
+function reset(){sid=Math.random().toString(36).slice(2,12);$("log").replaceChildren();bubble("Type hi to start.","bot");show("")}
+$("send").onclick=()=>send($("text").value);$("text").onkeydown=e=>{if(e.key==="Enter")send($("text").value)};$("reset").onclick=reset;reset();
+</script></body></html>"""
+
+
+@app.get("/", response_class=HTMLResponse)
+def home():
+    return PAGE
+
+
+@app.post("/chat")
+async def chat(request: Request):
+    """Web demo chat. 'web-' ids can never touch a real phone lead."""
+    try:
+        data = await request.json()
+        sid, text = str(data["session"]), str(data["text"])[:500]
+    except (ValueError, KeyError, TypeError):
+        raise HTTPException(400, "bad request")
+    if not re.fullmatch(r"[a-z0-9]{4,20}", sid):
+        raise HTTPException(400, "bad session")
+    phone = "web-" + sid
+    answer = reply(phone, text) or "Chat band hai. Dobara shuru karne ke liye start likhiye."
+    stage = q("SELECT stage FROM leads WHERE phone=?", (phone,))[0]["stage"]
+    return {"reply": answer, "stage": stage}
 
 
 if __name__ == "__main__":  # terminal chat demo, no WhatsApp needed
