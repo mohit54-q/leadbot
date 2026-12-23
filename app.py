@@ -12,6 +12,8 @@ VERIFY_TOKEN, APP_SECRET = os.getenv("VERIFY_TOKEN", "verify-me"), os.getenv("AP
 CITIES = os.getenv("CITIES", "Ludhiana,Chandigarh,Patiala,Jaipur,Indore").split(",")
 MODEL = os.getenv("OLLAMA_MODEL", "llama3.2:3b")
 app = FastAPI(title="LeadBot")
+BUSINESS_INFO = os.getenv("BUSINESS_INFO", "We build websites, chatbots and business automation for small businesses in India.")
+HISTORY = {}  # last few messages per chat, kept in memory
 
 
 def q(sql, args=()):
@@ -138,7 +140,53 @@ def intent(text):
         return "unclear"
 
 
+def ai(phone, text, stage):
+    """Ask the LLM: is this a question, or an answer to the current step? None if unavailable."""
+    key = os.getenv("GEMINI_API_KEY")
+    if not key:
+        return None
+    system = ("You are a polite sales assistant on chat. Reply in the customer's language (Hinglish if they use it). "
+              f"Business facts: {BUSINESS_INFO} Never invent prices, offers or promises; if unsure, say the team will confirm. "
+              f"Conversation step: {stage}. Steps: ask_interest, ask_need, ask_budget, ask_timeline. "
+              'Return only JSON: {"type": "question" or "answer", "interest": "yes", "no" or "unclear", '
+              '"reply": "short helpful answer if they asked a question or raised a doubt, else empty"}')
+    past = HISTORY.setdefault(phone, [])
+    try:
+        r = requests.post("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", timeout=30,
+                          headers={"Authorization": f"Bearer {key}"},
+                          json={"model": os.getenv("GEMINI_MODEL", "gemini-3.8-flash"),
+                                "response_format": {"type": "json_object"},
+                                "messages": [{"role": "system", "content": system}, *past[-6:],
+                                             {"role": "user", "content": text[:500]}]})
+        r.raise_for_status()
+        out = json.loads(r.json()["choices"][0]["message"]["content"])
+        past += [{"role": "user", "content": text[:500]}, {"role": "assistant", "content": str(out.get("reply", ""))}]
+        del past[:-6]
+        return out
+    except (requests.RequestException, ValueError, KeyError, IndexError, AttributeError) as e:
+        print("AI error:", e)
+        return None
+
+
 def reply(phone, text):
+    """Answer questions with AI, then continue the sales steps."""
+    rows = q("SELECT stage FROM leads WHERE phone=?", (phone,))
+    stage = rows[0]["stage"] if rows else "new"
+    nudge = {"ask_interest": "Kya aap interested hain?", "ask_need": "Aapko kis cheez mein help chahiye?",
+             "ask_budget": "Aapka approx budget kitna hai?", "ask_timeline": "Kab tak chahiye?",
+             "qualified": "Call chahiye to CALL likhiye.", "call_requested": ""}
+    if stage in nudge and text.strip().lower() not in ("stop", "unsubscribe", "call", "call me"):
+        out = ai(phone, text, stage)
+        if out:
+            done = stage in ("qualified", "call_requested")
+            if out.get("reply") and (done or out.get("type") == "question"):
+                return f"{out['reply']}\n\n{nudge[stage]}".strip()
+            if stage == "ask_interest" and out.get("interest") in ("yes", "no"):
+                text = out["interest"]
+    return flow(phone, text)
+
+
+def flow(phone, text):
     """Conversation state machine: interest -> need -> budget -> timeline -> qualified."""
     q("INSERT OR IGNORE INTO leads(phone) VALUES(?)", (phone,))
     stage = q("SELECT stage FROM leads WHERE phone=?", (phone,))[0]["stage"]
