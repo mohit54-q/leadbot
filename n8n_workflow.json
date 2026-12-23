@@ -1,0 +1,137 @@
+{
+ "name": "LeadBot Daily",
+ "nodes": [
+  {
+   "name": "Daily 10AM",
+   "type": "n8n-nodes-base.scheduleTrigger",
+   "typeVersion": 1.2,
+   "position": [
+    0,
+    0
+   ],
+   "id": "t",
+   "parameters": {
+    "rule": {
+     "interval": [
+      {
+       "triggerAtHour": 10
+      }
+     ]
+    }
+   }
+  },
+  {
+   "name": "Generate Leads",
+   "type": "n8n-nodes-base.httpRequest",
+   "typeVersion": 4.2,
+   "position": [
+    220,
+    0
+   ],
+   "id": "Generate Leads",
+   "parameters": {
+    "method": "POST",
+    "url": "http://127.0.0.1:8000/generate?limit=300",
+    "sendHeaders": true,
+    "headerParameters": {
+     "parameters": [
+      {
+       "name": "x-api-key",
+       "value": "change-me"
+      }
+     ]
+    },
+    "options": {
+     "timeout": 600000
+    }
+   }
+  },
+  {
+   "name": "Outreach Opted-in",
+   "type": "n8n-nodes-base.httpRequest",
+   "typeVersion": 4.2,
+   "position": [
+    440,
+    0
+   ],
+   "id": "Outreach Opted-in",
+   "parameters": {
+    "method": "POST",
+    "url": "http://127.0.0.1:8000/outreach?limit=50",
+    "sendHeaders": true,
+    "headerParameters": {
+     "parameters": [
+      {
+       "name": "x-api-key",
+       "value": "change-me"
+      }
+     ]
+    },
+    "options": {
+     "timeout": 600000
+    }
+   }
+  },
+  {
+   "name": "Daily Stats",
+   "type": "n8n-nodes-base.httpRequest",
+   "typeVersion": 4.2,
+   "position": [
+    660,
+    0
+   ],
+   "id": "Daily Stats",
+   "parameters": {
+    "method": "GET",
+    "url": "http://127.0.0.1:8000/stats",
+    "sendHeaders": true,
+    "headerParameters": {
+     "parameters": [
+      {
+       "name": "x-api-key",
+       "value": "change-me"
+      }
+     ]
+    },
+    "options": {
+     "timeout": 600000
+    }
+   }
+  }
+ ],
+ "connections": {
+  "Daily 10AM": {
+   "main": [
+    [
+     {
+      "node": "Generate Leads",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Generate Leads": {
+   "main": [
+    [
+     {
+      "node": "Outreach Opted-in",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Outreach Opted-in": {
+   "main": [
+    [
+     {
+      "node": "Daily Stats",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  }
+ }
+}
